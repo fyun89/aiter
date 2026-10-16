@@ -146,8 +146,9 @@ def _mxfp4_scale_from_amax(amax):
 def _mxfp4_ceil_scale_from_amax(amax):
     """E8M0 2^ceil(log2(amax / 6)) and its reciprocal, so no value saturates.
     Exact, from the exponent bits."""
-    # An all-zero block still gets a normal scale, 2^-126.
-    ratio = tl.maximum(amax, 6.0 * (2**-126)) * (1.0 / 6.0)
+    # The HIP quant starts every group maximum at 1e-10. A group below it, an all-zero
+    # group too, gets the scale 2^-35. Use the same floor so both quants agree.
+    ratio = tl.maximum(amax, 1e-10) * (1.0 / 6.0)
     # Adding 0x7FFFFF carries into the exponent unless the mantissa is zero.
     bs_e8m0 = (ratio.to(tl.uint32, bitcast=True) + 0x7FFFFF) >> 23
     quant_scale = ((254 - bs_e8m0) << 23).to(tl.float32, bitcast=True)

@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from aiter import logger
+from aiter.ops.quant import per_1x32_f4_quant_hip
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 from aiter.ops.triton.quant import dynamic_mxfp4_quant, dynamic_nvfp4_quant
 from aiter.ops.triton.utils._triton import arch_info
@@ -16,6 +17,7 @@ from aiter.utility.fp4_utils import (
 )
 from aiter.utility.fp4_utils import (
     e8m0_to_f32,
+    fp4_f32_to_e8m0_scale,
     mxfp4_to_f32,
 )
 
@@ -616,6 +618,125 @@ def test_mxfp4_quant_op_asm_matches_bits(scaling_mode):
         amax = x.reshape(m, -1, 32).abs().amax(-1).double().clamp(min=6 * 2**-126)
         ref = torch.ceil(torch.log2(amax / 6)).to(torch.int32) + 127
         torch.testing.assert_close(outs[0][1].int(), ref, atol=0, rtol=0)
+
+
+# The HIP MXFP4 quant starts every group maximum at 1e-10 (`float absMax = 1e-10f;` in
+# csrc/kernels/quant_kernels.cu). A group below it, an all-zero group too, gets the scale
+# 2^-35. The ceil scale of `_mxfp4_quant_op` (SCALING_MODE=1) has to do the same, or the
+# Triton and HIP quants disagree on those groups.
+_HIP_AMAX_FLOOR = 1e-10
+# "cpu" runs the kernels in the Triton interpreter (TRITON_INTERPRET=1).
+_QUANT_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+_TILE_GROUPS = 256  # 64 rows of 128 values, 4 groups of 32 in each row
+_HIP_FLOOR_FAMILIES = ["single_element", "pairs", "structured", "random"]
+
+
+def _hip_ceil_scale_ref(groups: torch.Tensor) -> torch.Tensor:
+    """E8M0 bytes that the HIP MXFP4 quant stores for groups of 32 values (torch)."""
+    amax = torch.clamp(groups.float().abs().amax(dim=-1), min=_HIP_AMAX_FLOOR)
+    return fp4_f32_to_e8m0_scale(amax).view(torch.uint8)
+
+
+def _hip_floor_groups(family: str) -> torch.Tensor:
+    """(G, 32) fp32 groups for one case family, G a multiple of the tile size."""
+    if family == "single_element":
+        # Every finite bf16 magnitude, both signs, alone in a group of zeros.
+        magnitudes = torch.arange(0x7F80, dtype=torch.int16).view(torch.bfloat16)
+        values = torch.cat([magnitudes.float(), -magnitudes.float()])
+        rows = torch.arange(values.numel())
+        groups = torch.zeros(values.numel(), 32)
+        groups[rows, rows % 32] = values
+    elif family == "pairs":
+        # Every 8th bf16 magnitude (sign alternates) with a second value in the last
+        # position: zero, negative zero, subnormal, around 1e-10, one, the largest.
+        a = torch.arange(0, 0x7F80, 8, dtype=torch.int16).view(torch.bfloat16).float()
+        a = a * (1 - 2 * (torch.arange(a.numel()) % 2))
+        bits = [0x0000, 0x0001, 0x007F, 0x2EC0, 0x2F00, 0x3F80, 0x7F7F]
+        v = torch.tensor(bits, dtype=torch.int16).view(torch.bfloat16).float()
+        v = torch.cat([v, -v])
+        groups = torch.zeros(a.numel() * v.numel(), 32)
+        groups[:, 0] = a.repeat_interleave(v.numel())
+        groups[:, 31] = v.repeat(a.numel())
+    elif family == "structured":
+        rows = [torch.zeros(32), -torch.zeros(32)]
+        edges = [1e-45, 1e-40, 2**-126, 6 * 2**-126, 1e-20, 1e-11, 9.9e-11, 1e-10]
+        edges += [1.01e-10, 1e-9, 1e-3, 1.0, 6.0, 6.0000005, 7.0, 1e30]
+        for t in edges:
+            one_hot = torch.zeros(32)
+            one_hot[5] = t
+            rows += [torch.full((32,), t), torch.full((32,), -t), one_hot]
+        # Rounding ties and the largest e2m1 value, below, at and above the floor.
+        ties = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0] * 4)
+        rows += [ties * 2.0**k for k in range(-50, 30, 5)]
+        groups = torch.stack(rows)
+    elif family == "random":
+        gen = torch.Generator().manual_seed(1234)
+        exponents = torch.randint(-140, 120, (16384, 1), generator=gen).float()
+        groups = torch.randn(16384, 32, generator=gen) * torch.exp2(exponents)
+    else:
+        raise ValueError(family)
+    pad = -groups.shape[0] % _TILE_GROUPS
+    return torch.cat([groups, groups.new_zeros(pad, 32)])
+
+
+def _triton_ceil_quant(groups: torch.Tensor, use_asm: bool = False):
+    """_mxfp4_quant_op(SCALING_MODE=1) on (G, 32) fp32 groups: (codes, scales)."""
+    x = groups.reshape(-1, 128).contiguous()
+    block_m = 64
+    x_fp4 = torch.empty(x.shape[0], 64, dtype=torch.uint8, device=x.device)
+    scales = torch.empty(x.shape[0], 4, dtype=torch.uint8, device=x.device)
+    _mxfp4_quant_op_kernel[(x.shape[0] // block_m,)](
+        x, x_fp4, scales, M=block_m, N=128, SCALING_MODE=1, USE_ASM=use_asm
+    )
+    return x_fp4, scales
+
+
+@pytest.mark.parametrize(
+    "amax, expected_byte",
+    [
+        (0.0, 92),  # an all-zero group gets 2^-35 (127 - 35), not 2^-126
+        (1e-45, 92),  # the smallest fp32 subnormal
+        (1e-20, 92),
+        (1e-11, 92),
+        (5e-11, 92),
+        (9.9e-11, 92),
+        (1e-10, 92),  # exactly the floor
+        (1.1e-10, 92),  # just above it: ceil(log2(1.1e-10 / 6)) is still -35
+        (1e-9, 95),
+        (1.0, 125),
+        (6.0, 127),  # amax / 6 is exactly 1, so no rounding up
+        (7.0, 128),
+    ],
+)
+def test_mxfp4_quant_op_ceil_scale_byte(amax, expected_byte):
+    groups = torch.zeros(_TILE_GROUPS, 32, device=_QUANT_DEVICE)
+    groups[:, 7] = amax
+    _, scales = _triton_ceil_quant(groups)
+    assert torch.all(scales == expected_byte), scales.flatten()[:8].tolist()
+
+
+@pytest.mark.parametrize("family", _HIP_FLOOR_FAMILIES)
+def test_mxfp4_quant_op_ceil_scale_matches_hip_reference(family):
+    groups = _hip_floor_groups(family).to(_QUANT_DEVICE)
+    _, scales = _triton_ceil_quant(groups)
+    torch.testing.assert_close(
+        scales.flatten(), _hip_ceil_scale_ref(groups), atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(
+    DEVICE_ARCH != "gfx950" or not torch.cuda.is_available(),
+    reason="The HIP MXFP4 quant needs a gfx950 GPU",
+)
+@pytest.mark.parametrize("use_asm", [False, True])
+@pytest.mark.parametrize("family", _HIP_FLOOR_FAMILIES)
+def test_mxfp4_quant_op_ceil_matches_hip_quant(family, use_asm):
+    # The HIP quant reads bf16, so both quants get the same bf16 values.
+    x = _hip_floor_groups(family).to(_QUANT_DEVICE).bfloat16().reshape(-1, 128)
+    hip_q, hip_s = per_1x32_f4_quant_hip(x, shuffle=False)
+    tri_q, tri_s = _triton_ceil_quant(x.float(), use_asm)
+    torch.testing.assert_close(tri_s, hip_s.view(torch.uint8), atol=0, rtol=0)
+    torch.testing.assert_close(tri_q, hip_q.view(torch.uint8), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("M, N", [(1, 3072), (300, 1024), (33, 100)])
